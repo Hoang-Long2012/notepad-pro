@@ -51,6 +51,15 @@ if ($Help) {
 }
 
 $ErrorActionPreference = 'Stop'
+trap {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Notepad Pro installer', 'OK', 'Error') | Out-Null
+    } catch {
+        Write-Error $_
+    }
+    exit 1
+}
 
 $AppName = 'Notepad Pro'
 $ExeName = 'NotepadPro.exe'
@@ -133,25 +142,34 @@ New-Item -Path $appPaths -Force | Out-Null
 Set-ItemProperty -Path $appPaths -Name '(default)' -Value $TargetExe
 Set-ItemProperty -Path $appPaths -Name 'Path' -Value $InstallDir
 
-$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotepadPro'
-New-Item -Path $uninstallKey -Force | Out-Null
+if (Test-Path -LiteralPath $TargetUninstall -PathType Leaf) {
+    $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotepadPro'
+    New-Item -Path $uninstallKey -Force | Out-Null
 
-$versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($TargetExe)
-$appVersion = if ($versionInfo.ProductVersion) { $versionInfo.ProductVersion.Trim() } else { '1.0.2' }
-$publisher = if ($versionInfo.CompanyName) { $versionInfo.CompanyName.Trim() } else { 'Notepad Pro contributors' }
-$estimatedSize = [int]((Get-Item -LiteralPath $TargetExe).Length / 1KB)
+    $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($TargetExe)
+    $appVersion = if ($versionInfo.ProductVersion) {
+        ($versionInfo.ProductVersion.Trim() -split '\+', 2)[0]
+    } else {
+        (Get-Item -LiteralPath $TargetExe).VersionInfo.FileVersion
+    }
+    $publisher = if ($versionInfo.CompanyName) { $versionInfo.CompanyName.Trim() } else { 'Notepad Pro contributors' }
+    $estimatedSize = [int]((Get-Item -LiteralPath $TargetExe).Length / 1KB)
+    $uninstallCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$TargetUninstall`""
 
-Set-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value $AppName
-Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $appVersion
-Set-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value $publisher
-Set-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value "$TargetExe,0"
-Set-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $InstallDir
-Set-ItemProperty -Path $uninstallKey -Name 'UninstallString' -Value "powershell.exe -ExecutionPolicy Bypass -File `"$TargetUninstall`""
-Set-ItemProperty -Path $uninstallKey -Name 'QuietUninstallString' -Value "powershell.exe -ExecutionPolicy Bypass -File `"$TargetUninstall`""
-Set-ItemProperty -Path $uninstallKey -Name 'EstimatedSize' -Value $estimatedSize -Type DWord
-Set-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -Type DWord
-Set-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -Type DWord
-Write-Host "  Windows uninstaller registered."
+    Set-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value $AppName
+    Set-ItemProperty -Path $uninstallKey -Name 'DisplayVersion' -Value $appVersion
+    Set-ItemProperty -Path $uninstallKey -Name 'Publisher' -Value $publisher
+    Set-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value "$TargetExe,0"
+    Set-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $InstallDir
+    Set-ItemProperty -Path $uninstallKey -Name 'UninstallString' -Value $uninstallCommand
+    Set-ItemProperty -Path $uninstallKey -Name 'QuietUninstallString' -Value $uninstallCommand
+    Set-ItemProperty -Path $uninstallKey -Name 'EstimatedSize' -Value $estimatedSize -Type DWord
+    Set-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -Type DWord
+    Set-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -Type DWord
+    Write-Host "  Windows uninstaller registered."
+} else {
+    Write-Warning "Could not register the app with Windows because '$TargetUninstall' is missing."
+}
 
 if (-not $NoOpenWith) {
     $appKey = 'HKCU:\Software\Classes\Applications\NotepadPro.exe'
@@ -178,21 +196,30 @@ if (-not $NoOpenWith) {
 }
 
 if (-not $NoPath) {
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $normalizedInstallDir = $InstallDir.TrimEnd('\', '/')
-    $entries = if ($userPath) {
-        $userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    } else {
-        @()
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $envKey) {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     }
-
-    $alreadyInPath = $entries | Where-Object { $_.Trim().TrimEnd('\', '/') -ieq $normalizedInstallDir }
-    if (-not $alreadyInPath) {
-        $newPath = (@($entries) + $InstallDir) -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "  Added to user PATH."
-    } else {
-        Write-Host "  Already in user PATH."
+    try {
+        $rawPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $pathKind = if ($envKey.GetValueNames() -contains 'Path') {
+            $envKey.GetValueKind('Path')
+        } else {
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $entries = @($rawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $normalizedInstallDir = $InstallDir.TrimEnd('\', '/')
+        $alreadyInPath = $entries | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_.Trim()).TrimEnd('\', '/') -ieq $normalizedInstallDir
+        }
+        if (-not $alreadyInPath) {
+            $envKey.SetValue('Path', ((@($entries) + $InstallDir) -join ';'), $pathKind)
+            Write-Host "  Added to user PATH."
+        } else {
+            Write-Host "  Already in user PATH."
+        }
+    } finally {
+        $envKey.Close()
     }
 
     # Update PATH in current PowerShell session
@@ -216,3 +243,6 @@ if (-not $NoPath) {
 Write-Host ''
 Write-Host "To remove it, uninstall from Windows Settings or run:"
 Write-Host "  powershell -ExecutionPolicy Bypass -File `"$TargetUninstall`""
+if (-not $NoPath) {
+    Write-Host '  Open a new terminal to use NotepadPro from PATH.'
+}

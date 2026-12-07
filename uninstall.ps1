@@ -42,16 +42,28 @@ if ($Help) {
 }
 
 $ErrorActionPreference = 'Stop'
+trap {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Notepad Pro uninstaller', 'OK', 'Error') | Out-Null
+    } catch {
+        Write-Error $_
+    }
+    exit 1
+}
 
 $AppName = 'Notepad Pro'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\NotepadPro'
 if ((Get-Location).Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
     Set-Location $env:TEMP
+    [Environment]::CurrentDirectory = $env:TEMP
 }
 $StartMenuLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$AppName.lnk"
 $DesktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"
 $ConfigDir = Join-Path $env:APPDATA 'NotepadPro'
 $LocalDataDir = Join-Path $env:LOCALAPPDATA 'NotepadPro'
+$hadInstallation = (Test-Path -LiteralPath $InstallDir) -or
+    (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotepadPro')
 
 if ($PurgeData -and -not $Force) {
     $answer = Read-Host "This deletes settings, session, and recovery data. Type YES to continue"
@@ -68,6 +80,15 @@ if ($running) {
 
 Write-Host "Removing $AppName..." -ForegroundColor Cyan
 
+if (Test-Path -LiteralPath $InstallDir) {
+    try {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
+        Write-Host "  Removed $InstallDir"
+    } catch {
+        throw "Could not remove '$InstallDir'. Close any program using files there and run the uninstaller again. Details: $($_.Exception.Message)"
+    }
+}
+
 foreach ($link in @($StartMenuLink, $DesktopLink)) {
     if (Test-Path -LiteralPath $link) {
         Remove-Item -LiteralPath $link -Force
@@ -77,8 +98,7 @@ foreach ($link in @($StartMenuLink, $DesktopLink)) {
 
 foreach ($key in @(
     'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\NotepadPro.exe',
-    'HKCU:\Software\Classes\Applications\NotepadPro.exe',
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotepadPro'
+    'HKCU:\Software\Classes\Applications\NotepadPro.exe'
 )) {
     if (Test-Path -Path $key) {
         Remove-Item -Path $key -Recurse -Force
@@ -87,15 +107,24 @@ foreach ($key in @(
 }
 
 # Remove from User PATH
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if ($userPath) {
-    $normalizedInstallDir = $InstallDir.TrimEnd('\', '/')
-    $entries = $userPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    $filtered = @($entries | Where-Object { $_.Trim().TrimEnd('\', '/') -ine $normalizedInstallDir })
-    if ($filtered.Count -ne $entries.Count) {
-        $newPath = $filtered -join ';'
-        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "  Removed $InstallDir from user PATH"
+$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if ($envKey) {
+    try {
+        $rawPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if (-not [string]::IsNullOrEmpty($rawPath)) {
+            $pathKind = $envKey.GetValueKind('Path')
+            $normalizedInstallDir = $InstallDir.TrimEnd('\', '/')
+            $entries = @($rawPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $filtered = @($entries | Where-Object {
+                [Environment]::ExpandEnvironmentVariables($_.Trim()).TrimEnd('\', '/') -ine $normalizedInstallDir
+            })
+            if ($filtered.Count -ne $entries.Count) {
+                $envKey.SetValue('Path', ($filtered -join ';'), $pathKind)
+                Write-Host "  Removed $InstallDir from user PATH"
+            }
+        }
+    } finally {
+        $envKey.Close()
     }
 }
 
@@ -109,9 +138,10 @@ if ($env:PATH) {
     }
 }
 
-if (Test-Path -LiteralPath $InstallDir) {
-    Remove-Item -LiteralPath $InstallDir -Recurse -Force
-    Write-Host "  Removed $InstallDir"
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotepadPro'
+if (Test-Path -LiteralPath $uninstallKey) {
+    Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+    Write-Host "  Removed registry key $uninstallKey"
 }
 
 if ($PurgeData) {
@@ -129,4 +159,8 @@ else {
 }
 
 Write-Host ''
-Write-Host 'Notepad Pro has been removed.' -ForegroundColor Green
+if ($hadInstallation) {
+    Write-Host 'Notepad Pro has been removed.' -ForegroundColor Green
+} else {
+    Write-Host 'Notepad Pro was not installed; removed any leftover user data and registrations.' -ForegroundColor Green
+}
